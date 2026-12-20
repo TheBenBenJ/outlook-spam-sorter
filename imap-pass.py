@@ -40,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("OUTLOOK_SORTER_DATA") or HERE)
 WORK = DATA / "work"
 EML = WORK / "eml"
-SPAM_CONFIDENCE = 0.6
+SPAM_CONFIDENCE = 0.8
 MAX_DURATION = 30 * 60
 CHUNK = 200
 # Journal locations and verdicts as read by the owner (not raw IMAP folder names).
@@ -333,12 +333,12 @@ def junk_folder(client: Any, names: dict[str, str]) -> dict[str, Any]:
     restore = by_class["legitime"] + [
         row for row in by_class["connu_gmail"] if verdict_of(row).get("verdict") == "legitime"
     ]
-    # Strict filtering: unknown senders judged spam (>= 60%) or doubtful go to Deleted Items (30 days).
+    # Delete unknown senders only on high-confidence spam (>= 80%, Deleted Items kept 30 days).
+    # Doubtful mails and lower-confidence spam stay in Junk for human review.
     new_spam = [
         row
         for row in by_class["a_classer"]
-        if (verdict_of(row).get("verdict") == "spam" and verdict_of(row).get("confiance", 0) >= SPAM_CONFIDENCE)
-        or verdict_of(row).get("verdict") == "douteux"
+        if verdict_of(row).get("verdict") == "spam" and verdict_of(row).get("confiance", 0) >= SPAM_CONFIDENCE
     ]
     remove = by_class["spam_connu"] + new_spam
     waiting = [row for row in to_judge if row not in restore and row not in remove]

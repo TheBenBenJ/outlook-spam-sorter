@@ -136,14 +136,11 @@ class Local(http.server.BaseHTTPRequestHandler):
         rows = [json.loads(line) for line in body["messages"][0]["content"].splitlines() if line.startswith("{")]
         avis: list[dict[str, Any]] = []
         for row in rows:
-            verdict = "spam" if "xq" in row["from"] else "douteux" if row["from"].startswith("dubious@") else "legitime"
-            avis.append(
-                {
-                    "n": row["n"],
-                    "verdict": verdict,
-                    "confiance": 1.5 if row["from"].startswith("over@") else 0.95,
-                }
+            verdict = "spam" if "xq" in row["from"] else "douteux" if row["from"].startswith("dubious") else "legitime"
+            confidence = (
+                1.5 if row["from"].startswith("over@") else 0.7 if row["from"].startswith("borderline@") else 0.95
             )
+            avis.append({"n": row["n"], "verdict": verdict, "confiance": confidence})
             if row["from"].startswith("twice@"):
                 avis.append({"n": row["n"], "verdict": "spam", "confiance": 0.95})
             if row["from"].startswith("invent@"):
@@ -215,6 +212,7 @@ def setup(tmp: Path) -> FakeIMAP:
             ("Junk", "friend@example.org", "Photos du week-end", today),
             ("Junk", "Casino <a@spam.example>", "BONUS 400%", today),
             ("Junk", "Colis <no-reply@xq7rt.biz>", "Votre colis", today),
+            ("Junk", "Promo <borderline@xq-mid.example>", "Offre limite", today),
             ("Junk", "Offre <dubious@odd.example>", "Offre spéciale", today),
             ("Junk", "Shop <news@shop.example>", "Nouveautés", today),
             ("INBOX", "me@example.com", "Note à moi", today),
@@ -263,10 +261,13 @@ def _check_trial_and_real_pass(tmp: Path, fake: FakeIMAP) -> Path:
     notes: list[str] = []
     ok(run(tmp, fake, notes=notes) == 0, "real pass ends well")
     ok(
-        fake.senders("Deleted") == ["a@spam.example", "dubious@odd.example", "no-reply@xq7rt.biz"],
-        "spam to Deleted Items: known domain, confident verdict, doubtful unknown sender",
+        fake.senders("Deleted") == ["a@spam.example", "no-reply@xq7rt.biz"],
+        "spam to Deleted Items: known domain and high-confidence spam verdict only",
     )
-    ok(fake.senders("Junk") == ["news@shop.example"], "an unknown sender judged legitimate stays in junk")
+    ok(
+        fake.senders("Junk") == ["borderline@xq-mid.example", "dubious@odd.example", "news@shop.example"],
+        "unknown senders judged legitimate, doubtful, or spam below 80% stay in junk",
+    )
     ok(
         fake.senders("Archivage")
         == ["bank@example.net", "friend@example.org", "me@example.com", "old@unknown.example"],
@@ -280,16 +281,16 @@ def _check_trial_and_real_pass(tmp: Path, fake: FakeIMAP) -> Path:
     )
     st = json.loads((tmp / "outlook-state.json").read_text())
     ok(
-        st["a_verifier"] == 2 and st["recuperes"] == 2 and st["archives"] == 4 and st["echec"] is None,
+        st["a_verifier"] == 4 and st["recuperes"] == 2 and st["archives"] == 4 and st["echec"] is None,
         "outlook-state.json written",
     )
     mem = json.loads((tmp / "senders.json").read_text())
     ok(
-        "friend@example.org" in mem["legitimes"] and mem["historique"][-1]["supprimes"] == 3,
+        "friend@example.org" in mem["legitimes"] and mem["historique"][-1]["supprimes"] == 2,
         "senders.json: known sender learned, run in the history",
     )
     ok(
-        len(notes) == 1 and "2 à vérifier" in notes[0] and "@" not in notes[0],
+        len(notes) == 1 and "4 à vérifier" in notes[0] and "@" not in notes[0],
         "notified once (more to review), without any address",
     )
     ok(not list((tmp / "work" / "eml").iterdir()) and not list((tmp / "work").glob("*.json")), "work/ emptied")
@@ -303,8 +304,8 @@ def _check_real_pass_journal(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
         Counter(item["action"] for item in events)
         == {
             "remis en boîte": 2,
-            "spam supprimé": 3,
-            "à vérifier": 2,
+            "spam supprimé": 2,
+            "à vérifier": 4,
             "récupéré dans Gmail": 2,
             "archivé": 4,
             "ajouté aux légitimes": 1,
@@ -348,6 +349,8 @@ def _check_real_pass_journal(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
     ok(
         ev["à vérifier", "news@shop.example"]["from"] == "Courrier indésirable"
         and "seul un expéditeur connu" in ev["à vérifier", "news@shop.example"]["detail"]
+        and "jugé douteux" in ev["à vérifier", "dubious@odd.example"]["detail"]
+        and "pas assez sûr pour supprimer (il faut 80 %)" in ev["à vérifier", "borderline@xq-mid.example"]["detail"]
         and ev["à vérifier", "stranger@unknown.example"]["detail"].endswith("expéditeur inconnu"),
         "journal: mails left to review, and why",
     )
@@ -363,7 +366,7 @@ def _check_real_pass_journal(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
         and ev["archivé", "bank@example.net"]["to"] == "Archivage",
         "journal: archived, and why",
     )
-    summary_key = "2 remis en boîte, 3 spams supprimés, 2 déposés dans Gmail, 4 archivés, 2 à vérifier."
+    summary_key = "2 remis en boîte, 2 spams supprimés, 2 déposés dans Gmail, 4 archivés, 4 à vérifier."
     ok(ev["passage terminé", summary_key]["object"] == "Outlook.com", "journal: the pass's counts")
     ok(
         len({item["run"] for item in events}) == 1
@@ -424,23 +427,28 @@ def _check_failures_and_deposits(tmp: Path, fake: FakeIMAP, journal: Path) -> No
     fake.add("INBOX", "friend@example.org", "Encore des photos", TODAY.isoformat())
     for idx in range(3):
         fake.add("Junk", f"promo{idx}@xqz.example", "Gagnez !", TODAY.isoformat())
+        fake.add("Junk", f"dubious{idx}@odd-bulk.example", "Abonnement activé", TODAY.isoformat())
     count_before = len(journal.read_text().splitlines())
     ok(run(tmp, fake) == 0, "pass with a refused and a failed deposit ends well")
     new = [json.loads(line) for line in journal.read_text().splitlines()[count_before:]]
     ok(
         [item["action"] for item in new]
-        == ["spam supprimé"] * 3 + ["à vérifier", "échec", "ajouté aux domaines spam", "passage terminé"]
-        and new[3]["object"] == "Relevé suspect"
-        and new[3]["detail"].endswith("dépôt dans Gmail refusé : DMARC en échec")
-        and new[4]["object"] == "Encore des photos"
-        and new[4]["to"] == "Gmail"
-        and "dépôt dans Gmail échoué : Gmail injoignable" in new[4]["detail"],
-        "journal: a refused deposit waits, a failed one is an « échec » on that mail",
+        == ["spam supprimé"] * 3
+        + ["à vérifier"] * 3
+        + ["à vérifier", "échec", "ajouté aux domaines spam", "passage terminé"]
+        and new[6]["object"] == "Relevé suspect"
+        and new[6]["detail"].endswith("dépôt dans Gmail refusé : DMARC en échec")
+        and new[7]["object"] == "Encore des photos"
+        and new[7]["to"] == "Gmail"
+        and "dépôt dans Gmail échoué : Gmail injoignable" in new[7]["detail"],
+        "journal: doubtful mails and refused deposits wait, a failed deposit is an « échec » on that mail",
     )
     ok(
-        new[5]["object"] == "xqz.example" and new[5]["detail"].startswith("3 spams sûrs"),
+        new[8]["object"] == "xqz.example" and new[8]["detail"].startswith("3 spams sûrs"),
         "journal: a spam domain learned by record.py",
     )
+    saved_domains = json.loads((tmp / "senders.json").read_text())["spam_confirme_domaines"]
+    ok("odd-bulk.example" not in saved_domains, "doubtful mails never auto-blacklist their domain")
 
 
 def _check_local_model_outage(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
@@ -487,7 +495,7 @@ def _check_local_model_outage(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
     )
     failed = [item for item in new if item["action"] == "échec"]
     expected_prefix = (
-        "3 mails sur 3 sans avis du modèle local, ils attendent le prochain passage : local model qwen3.5-9b: 0 of 3"
+        "8 mails sur 8 sans avis du modèle local, ils attendent le prochain passage : local model qwen3.5-9b: 0 of 8"
     )
     ok(
         len(failed) == 2
@@ -619,7 +627,8 @@ def test_classify_standalone() -> None:
             and sent["chat_template_kwargs"] == {"enable_thinking": False}
             and "tools" not in sent
             and "tool_choice" not in sent
-            and "quel que soit ce verdict : un spam évident vaut 1" in sent["messages"][0]["content"],
+            and "quel que soit ce verdict : un spam évident vaut 1" in sent["messages"][0]["content"]
+            and "correspond à la marque citée dans l'objet" in sent["messages"][0]["content"],
             "classify: strict schema, one answer per row from closed list, temp 0, no thinking, no tool",
         )
         code, out, err = _run_classify(
