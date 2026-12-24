@@ -14,6 +14,7 @@ Inbox: stuck mails from trusted senders are deposited into Gmail via ``reinjecte
 then archived; duplicates, noise, and old unknown mails are archived.
 Optional ``$OUTLOOK_SORTER_NOTIFY`` is invoked as ``<cmd> "Tri mails Outlook" "<text>"``
 on failure or when the count of mails to review rises (never carrying addresses/subjects).
+Decisions taken by a person in the Dashboard (decisions.py) are applied first.
 State lives in ``$OUTLOOK_SORTER_DATA`` (default: this folder).
 """
 
@@ -69,6 +70,7 @@ def _parse_dry_run(argv: list[str]) -> bool:
 
 
 activity = _import_sibling("activity")
+decisions = _import_sibling("decisions")
 outlook_imap = _import_sibling("outlook_imap")
 DRY_RUN = _parse_dry_run(sys.argv[1:])
 RUN = activity.now()
@@ -239,40 +241,41 @@ def check(typ: str, data: Any, what: str) -> Any:
     return data
 
 
+def _header_row(part: Any) -> dict[str, Any] | None:
+    """Build the row analyze.py expects from one FETCH part, or None when it holds no mail."""
+    uid = re.search(rb"UID (\d+)", part[0]) if isinstance(part, tuple) else None
+    if not uid:
+        return None
+    when = imaplib.Internaldate2tuple(part[0])
+    # Spam headers frequently contain raw UTF-8 bytes outside RFC 2047 encoding.
+    msg = email.message_from_string(part[1].decode("utf-8", "replace"))
+    name, address = email.utils.parseaddr(header(msg, "From"))
+    subj = header(msg, "Subject")
+    return {
+        "id": uid[1].decode(),
+        "from": address.strip().lower(),
+        "l": clean(f"{name} {subj}"),
+        "date": time.strftime("%Y-%m-%d", when) if when else None,
+        "subject": clean(subj),
+    }
+
+
+def _read_rows(client: Any, uids: str) -> list[dict[str, Any]]:
+    """Fetch the headers and received dates of some mails of the selected folder."""
+    data = check(
+        *client.uid("FETCH", uids, "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])"),
+        "lecture des en-têtes",
+    )
+    return [row for row in map(_header_row, data) if row]
+
+
 def snapshot(client: Any, folder: str) -> list[dict[str, Any]]:
     """Fetch mail headers and received dates from an IMAP folder as analyze.py expects."""
     check(*client.select(f'"{folder}"', readonly=DRY_RUN), f"ouverture de {folder}")
     uids = check(*client.uid("SEARCH", None, "ALL"), "recherche")[0].split()
     rows: list[dict[str, Any]] = []
     for index in range(0, len(uids), CHUNK):
-        data = check(
-            *client.uid(
-                "FETCH",
-                b",".join(uids[index : index + CHUNK]).decode(),
-                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])",
-            ),
-            "lecture des en-têtes",
-        )
-        for part in data:
-            if not isinstance(part, tuple):
-                continue
-            uid = re.search(rb"UID (\d+)", part[0])
-            if not uid:
-                continue
-            when = imaplib.Internaldate2tuple(part[0])
-            # Spam headers frequently contain raw UTF-8 bytes outside RFC 2047 encoding.
-            msg = email.message_from_string(part[1].decode("utf-8", "replace"))
-            name, address = email.utils.parseaddr(header(msg, "From"))
-            subj = header(msg, "Subject")
-            rows.append(
-                {
-                    "id": uid[1].decode(),
-                    "from": address.strip().lower(),
-                    "l": clean(f"{name} {subj}"),
-                    "date": time.strftime("%Y-%m-%d", when) if when else None,
-                    "subject": clean(subj),
-                }
-            )
+        rows += _read_rows(client, b",".join(uids[index : index + CHUNK]).decode())
     return rows
 
 
@@ -416,6 +419,68 @@ def deposit(client: Any, uid: str, script: Any) -> dict[str, Any]:
         return {"statut": "echec", "motif": clean(result.stderr, 120) or "pas de réponse"}
     finally:
         eml_path.unlink(missing_ok=True)
+
+
+def _keep_mail(client: Any, row: dict[str, Any], place: str, archive: str, script: Any) -> tuple[str, str]:
+    """Deposit into Gmail the mail a person vouched for, then archive it; return ``(result, reason)``.
+
+    ``--force``: the person's word replaces the known-sender check, for this mail only; no list learns the sender.
+    """
+    if not script:
+        return "failed", "dépôt dans Gmail non réglé"
+    command = script if isinstance(script, list) else [script]
+    reply = deposit(client, row["id"], [*command, "--force"])
+    if reply.get("statut") not in ("depose", "deja"):
+        return "failed", clean(reply.get("motif"), 300) or "sans raison donnée"
+    text = f"{row['from'] or decisions.NO_SENDER} : gardé par toi depuis le Dashboard"
+    move(client, [row], archive, lambda _: event("récupéré dans Gmail", row["subject"], place, PLACE["gmail"], text))
+    return "done", ""
+
+
+def _apply_decision(client: Any, names: dict[str, str], script: Any, decision: Any) -> tuple[str, str]:
+    """Apply one decision to the mail it names, if it is still there and still the same."""
+    if decision.folder not in (names["junk"], "INBOX"):
+        return "failed", "dossier inconnu"
+    check(*client.select(f'"{decision.folder}"', readonly=False), f"ouverture de {decision.folder}")
+    row = next((r for r in _read_rows(client, decision.uid) if r["id"] == decision.uid), None)
+    if row is None:
+        return "missing", ""
+    if not decision.matches(row):
+        return "changed", ""
+    place = PLACE["outlook"] if decision.folder == "INBOX" else PLACE["junk"]
+    if decision.choice == "keep":
+        return _keep_mail(client, row, place, names["archive"], script)
+    text = f"{row['from'] or decisions.NO_SENDER} : supprimé par toi depuis le Dashboard"
+    move(client, [row], names["trash"], lambda _: event("spam supprimé", row["subject"], place, PLACE["trash"], text))
+    return "done", ""
+
+
+def apply_decisions(client: Any, names: dict[str, str], script: Any) -> list[tuple[Path, str, str]]:
+    """Apply the decisions waiting in ``decisions/`` and return ``(request, result, reason)`` for each.
+
+    The answers are written at the end of the pass (``answer_decisions``): whoever reads one then finds the list of
+    waiting mails already up to date.
+    """
+    if DRY_RUN:
+        return []
+    answers: list[tuple[Path, str, str]] = []
+    for decision in decisions.pending(DATA):
+        try:
+            result, reason = _apply_decision(client, names, script, decision)
+        except (OSError, imaplib.IMAP4.error, subprocess.SubprocessError, RuntimeError) as error:
+            result, reason = "failed", clean(error, 200)
+        log(f"decision: {decision.choice} {decision.folder}:{decision.uid}, {result}", reason)
+        answers.append((decision.path, result, reason))
+    return answers
+
+
+def answer_decisions(answers: list[tuple[Path, str, str]]) -> None:
+    """Tell the requester what became of each decision."""
+    for path, result, reason in answers:
+        try:
+            decisions.answer(path, result, reason)
+        except OSError as error:
+            log("decision not answered:", clean(error, 120))
 
 
 def _deposit_candidates(batch: InboxBatch, to_recover: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -640,9 +705,11 @@ def main() -> int:
     except OSError, ValueError, TypeError:
         pass
     client = None
+    answers: list[tuple[Path, str, str]] = []
     try:
         client = outlook_imap.connect()
         names = outlook_imap.folders(client)
+        answers = apply_decisions(client, names, settings.get("reinjecter"))
         junk = junk_folder(client, names)
         box = inbox(client, names, settings.get("reinjecter"))
         to_review = junk["waiting"] + box["waiting"]
@@ -672,6 +739,7 @@ def main() -> int:
         log("failure:", type(error).__name__, clean(error, 200))
         fail(clean(error, 150), False, clean(f"{type(error).__name__} : {error}", 1000))
     finally:
+        answer_decisions(answers)
         if client is not None:
             try:
                 client.logout()
