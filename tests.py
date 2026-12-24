@@ -26,7 +26,15 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parent
 TODAY = datetime.date.today()
-CODE_FILES = ("activity.py", "analyze.py", "classify.py", "record.py", "imap-pass.py", "outlook_imap.py")
+CODE_FILES = (
+    "activity.py",
+    "analyze.py",
+    "classify.py",
+    "decisions.py",
+    "record.py",
+    "imap-pass.py",
+    "outlook_imap.py",
+)
 MARKS = Path(tempfile.mkdtemp(prefix="outlook-tests-"))
 # Created by the fake claude binary if anything ever tries to call Claude.
 CLAUDE_CALLED = MARKS / "claude-called"
@@ -89,6 +97,8 @@ class FakeIMAP:
         if cmd == "FETCH":
             out: list[Any] = []
             for uid in args[0].split(","):
+                if uid not in box:  # as a real server: an unknown UID is no error, it has no answer
+                    continue
                 sender, subject, day = box[uid]
                 imap_date = datetime.date.fromisoformat(day).strftime("%d-%b-%Y")
                 head = f"From: {sender}\r\nSubject: {subject}\r\n\r\n".encode()
@@ -545,6 +555,110 @@ def _check_local_model_outage(tmp: Path, fake: FakeIMAP, journal: Path) -> None:
     )
 
 
+def _ask(tmp: Path, name: str, **fields: str) -> Path:
+    """Write one decision request as the Dashboard does and return its path."""
+    folder = tmp / "decisions"
+    folder.mkdir(exist_ok=True)
+    path = folder / f"{name}.json"
+    path.write_text(json.dumps(fields))
+    return path
+
+
+def _answers(tmp: Path) -> dict[str, tuple[str, str]]:
+    """Read the results the pass wrote, by request name."""
+    found = {}
+    for path in (tmp / "decisions").glob("*.result.json"):
+        reply = json.loads(path.read_text())
+        found[path.name.removesuffix(".result.json")] = (reply["result"], reply["reason"])
+    return found
+
+
+def test_decisions() -> None:
+    """Verify the decisions of the Dashboard: what moves, what never does, and what is answered."""
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        fake = setup(tmp)
+        for mod_name in ("activity", "outlook_imap"):  # imported again from this copy, whose journal is another file
+            sys.modules.pop(mod_name, None)
+        (tmp / "deposit.py").write_text(
+            "import json, sys\n"
+            "open(sys.argv[0] + '.log', 'a').write(json.dumps(sys.argv[1:-1]) + '\\n')\n"
+            "print(json.dumps({'statut': 'depose', 'de': 'x', 'objet': 'y'}))\n"
+        )
+        doubtful = {"folder": "Junk", "uid": "6", "sender": "dubious@odd.example", "subject": "Offre spéciale"}
+        shop = {"folder": "Junk", "uid": "7", "sender": "news@shop.example", "subject": "Nouveautés"}
+        stranger = {"folder": "INBOX", "uid": "9", "sender": "stranger@unknown.example", "subject": "Bonjour"}
+        _ask(tmp, "trial", **doubtful, choice="delete")
+        ok(
+            run(tmp, fake, ("trial",)) == 0 and "dubious@odd.example" in fake.senders("Junk") and not _answers(tmp),
+            "decisions: a trial applies nothing",
+        )
+        (tmp / "decisions" / "trial.json").unlink()
+
+        _ask(tmp, "delete", **doubtful, choice="delete")
+        _ask(tmp, "keep", **shop, choice="keep")
+        _ask(tmp, "changed", **{**stranger, "subject": "Un autre mail"}, choice="delete")
+        _ask(tmp, "missing", **{**stranger, "uid": "999"}, choice="delete")
+        _ask(tmp, "folder", **{**stranger, "folder": "Sent"}, choice="delete")
+        _ask(tmp, "choice", **stranger, choice="expunge")
+        _ask(tmp, "uid", **{**stranger, "uid": "1:*"}, choice="delete")
+        old = _ask(tmp, "old", **stranger, choice="delete")
+        yesterday = datetime.datetime.now().timestamp() - 25 * 3600
+        os.utime(old, (yesterday, yesterday))
+        ok(run(tmp, fake) == 0, "decisions: the pass ends well")
+        ok(
+            "dubious@odd.example" in fake.senders("Deleted") and "dubious@odd.example" not in fake.senders("Junk"),
+            "decisions: a deleted mail goes to Deleted Items",
+        )
+        ok("news@shop.example" in fake.senders("Archivage"), "decisions: a kept mail is archived in Outlook")
+        ok(
+            json.loads((tmp / "deposit.py.log").read_text().splitlines()[0]) == ["--force"],
+            "decisions: a kept mail is handed to Gmail on the person's word",
+        )
+        ok(
+            "news@shop.example" not in json.loads((tmp / "senders.json").read_text())["legitimes"],
+            "decisions: keeping one mail puts its sender on no list",
+        )
+        ok(fake.senders("INBOX") == ["stranger@unknown.example"], "decisions: nothing else moved")
+        ok(
+            _answers(tmp)
+            == {
+                "delete": ("done", ""),
+                "keep": ("done", ""),
+                "changed": ("changed", ""),
+                "missing": ("missing", ""),
+                "folder": ("failed", "dossier inconnu"),
+                "choice": ("failed", "demande illisible"),
+                "uid": ("failed", "demande illisible"),
+            }
+            and all(p.name.endswith(".result.json") for p in (tmp / "decisions").iterdir()),
+            "decisions: each request answered then removed, an outdated one dropped",
+        )
+        events = [json.loads(line) for line in (tmp / "activity.jsonl").read_text().splitlines()]
+        ok(
+            [(e["action"], e["object"], e["to"]) for e in events if "par toi depuis" in e.get("detail", "")]
+            == [
+                ("spam supprimé", "Offre spéciale", "Éléments supprimés"),
+                ("récupéré dans Gmail", "Nouveautés", "Gmail"),
+            ],
+            "decisions: both in the journal, as the person's",
+        )
+        waiting = json.loads((tmp / "activity-waiting.json").read_text())
+        ok(
+            not [key for key in waiting if key.startswith(("Junk:6:", "Junk:7:"))],
+            "decisions: a decided mail no longer waits",
+        )
+
+        (tmp / "deposit.py").write_text('print(\'{"statut": "refuse", "motif": "trop volumineux"}\')\n')
+        _ask(tmp, "refused", **stranger, choice="keep")
+        ok(
+            run(tmp, fake) == 0
+            and _answers(tmp)["refused"] == ("failed", "trop volumineux")
+            and fake.senders("INBOX") == ["stranger@unknown.example"],
+            "decisions: a mail Gmail refuses stays where it is, and says why",
+        )
+
+
 def test_separate_data_folder() -> None:
     """Verify OUTLOOK_SORTER_DATA keeps all state out of the code directory."""
     with tempfile.TemporaryDirectory() as directory:
@@ -782,6 +896,7 @@ def main() -> int:
         _check_real_pass_journal(tmp, fake, journal)
         _check_failures_and_deposits(tmp, fake, journal)
         _check_local_model_outage(tmp, fake, journal)
+    test_decisions()
     test_separate_data_folder()
     test_classify_standalone()
     test_activity_journal()

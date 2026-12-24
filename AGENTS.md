@@ -11,6 +11,7 @@ Quick reference for coding agents working in this repository. Detailed engineeri
 | `analyze.py` | Deterministic sender/rule evaluation for junk and inbox snapshots. |
 | `classify.py` | Tool-less local LLM classifier (strict JSON schema, confidence threshold). |
 | `record.py` | Updates `senders.json`, `approved.json`, and `outlook-state.json` (read by Dashboard). |
+| `decisions.py` | Requests a person left from the Dashboard on a mail to review (`decisions/`), and their answers. |
 | `activity.py` | Mode-600 JSONL activity journal with 90-day / size rotation. |
 | `daily-pass.mjs` | macOS headless-Chrome fallback pass (launched by `run.sh`). |
 | `tests.py` | Deterministic offline test suite (fake IMAP + fake local model, `python3 -I tests.py`). |
