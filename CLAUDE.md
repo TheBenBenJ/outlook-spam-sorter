@@ -19,7 +19,7 @@ Daily unattended Outlook.com (Hotmail) junk cleaner and stuck-inbox recovery too
    - Every new rule, classifier change, or bug fix MUST include deterministic offline unit tests in `tests.py` (fake IMAP server, fake local model, zero network/secrets).
    - Keep `README.md`, `CLAUDE.md`, and `AGENTS.md` accurate and up to date whenever structure, scripts, or workflows change.
 6. **Linting & validation before every commit**:
-   - Python: `ruff check . && ruff format --check .` and `python3 -m py_compile *.py`
+   - Python: `ruff check . && ruff format --check . && mypy .` and `python3 -m py_compile *.py`
    - JS/Shell: `node --check daily-pass.mjs`, `zsh -n run.sh`
    - Tests: `python3 -I tests.py`
 
