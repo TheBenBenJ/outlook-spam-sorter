@@ -20,7 +20,7 @@ Quick reference for coding agents working in this repository. Detailed engineeri
 ## Verification Commands
 
 ```bash
-ruff check . && ruff format --check .
+ruff check . && ruff format --check . && mypy .
 python3 -I tests.py
 node --check daily-pass.mjs
 zsh -n run.sh
@@ -28,6 +28,6 @@ zsh -n run.sh
 
 ## Deployment
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `py_compile`, Ruff lint & format, `python -I tests.py`, `node --check`, `bash -n`/`shellcheck`, `zsh -n`, and JSON checks. A green push on `main` fast-forwards `production`, which `deploy-watch` applies on `pc-benjamin`.
+GitHub Actions (`.github/workflows/ci.yml`) runs `py_compile`, Ruff lint & format, strict `mypy`, `python -I tests.py`, `node --check`, `bash -n`/`shellcheck`, `zsh -n`, and JSON checks. A green push on `main` fast-forwards `production`, which `deploy-watch` applies on `pc-benjamin`.
 
 Agents use one dedicated branch and pull request per development, link the ticket and checks, and never push directly to `main` or `production`. Merge after applicable checks without asking for human approval (Benjamin, 15/12/2026). If CI explicitly skips all changed paths, record the skipped CI and run local checks.
