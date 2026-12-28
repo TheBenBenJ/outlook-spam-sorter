@@ -69,11 +69,12 @@ jobs:
           while IFS= read -r f; do python -m py_compile "$f" || status=1; done < "$RUNNER_TEMP/python.list"
           exit $status
 
-      - name: Python (Ruff lint and format)
+      - name: Python (Ruff lint, format, and mypy)
         run: |
-          pip install --quiet ruff
+          pip install --quiet ruff mypy
           ruff check .
           ruff format --check .
+          mypy .
 
       - name: Offline tests of the IMAP pass and classify.py (fake IMAP server, fake local model)
         run: python -I tests.py

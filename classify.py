@@ -124,7 +124,8 @@ def keep(answers: Any, wanted: set[int]) -> dict[str, dict[str, Any]]:
             type(row_id) is not int
             or row_id not in wanted
             or verdict not in VERDICTS
-            or type(confidence) not in (int, float)
+            or not isinstance(confidence, (int, float))
+            or isinstance(confidence, bool)
             or not 0 <= confidence <= 1
         ):
             continue
