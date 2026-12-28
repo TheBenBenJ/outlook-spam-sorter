@@ -262,17 +262,17 @@ def _header_row(part: Any) -> dict[str, Any] | None:
 
 def _read_rows(client: Any, uids: str) -> list[dict[str, Any]]:
     """Fetch the headers and received dates of some mails of the selected folder."""
-    data = check(
-        *client.uid("FETCH", uids, "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])"),
-        "lecture des en-têtes",
-    )
+    typ, raw = client.uid("FETCH", uids, "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+    data = check(typ, raw, "lecture des en-têtes")
     return [row for row in map(_header_row, data) if row]
 
 
 def snapshot(client: Any, folder: str) -> list[dict[str, Any]]:
     """Fetch mail headers and received dates from an IMAP folder as analyze.py expects."""
-    check(*client.select(f'"{folder}"', readonly=DRY_RUN), f"ouverture de {folder}")
-    uids = check(*client.uid("SEARCH", None, "ALL"), "recherche")[0].split()
+    sel_typ, sel_data = client.select(f'"{folder}"', readonly=DRY_RUN)
+    check(sel_typ, sel_data, f"ouverture de {folder}")
+    typ, raw = client.uid("SEARCH", None, "ALL")
+    uids = check(typ, raw, "recherche")[0].split()
     rows: list[dict[str, Any]] = []
     for index in range(0, len(uids), CHUNK):
         rows += _read_rows(client, b",".join(uids[index : index + CHUNK]).decode())
@@ -289,7 +289,8 @@ def move(
     done = 0
     for index in range(0, len(rows), CHUNK):
         chunk = rows[index : index + CHUNK]
-        check(*client.uid("MOVE", ",".join(row["id"] for row in chunk), f'"{dest}"'), "déplacement")
+        typ, raw = client.uid("MOVE", ",".join(row["id"] for row in chunk), f'"{dest}"')
+        check(typ, raw, "déplacement")
         done += len(chunk)
         if moved is not None:
             for row in chunk:
@@ -404,7 +405,8 @@ def junk_folder(client: Any, names: dict[str, str]) -> dict[str, Any]:
 
 def deposit(client: Any, uid: str, script: Any) -> dict[str, Any]:
     """Fetch a raw .eml with BODY.PEEK[] and hand it to the reinjection script."""
-    data = check(*client.uid("FETCH", uid, "(BODY.PEEK[])"), "lecture du mail")
+    typ, raw_data = client.uid("FETCH", uid, "(BODY.PEEK[])")
+    data = check(typ, raw_data, "lecture du mail")
     raw = next((part[1] for part in data if isinstance(part, tuple)), None)
     if not raw:
         return {"statut": "echec", "motif": "mail introuvable"}
@@ -441,7 +443,8 @@ def _apply_decision(client: Any, names: dict[str, str], script: Any, decision: A
     """Apply one decision to the mail it names, if it is still there and still the same."""
     if decision.folder not in (names["junk"], "INBOX"):
         return "failed", "dossier inconnu"
-    check(*client.select(f'"{decision.folder}"', readonly=False), f"ouverture de {decision.folder}")
+    sel_typ, sel_data = client.select(f'"{decision.folder}"', readonly=False)
+    check(sel_typ, sel_data, f"ouverture de {decision.folder}")
     row = next((r for r in _read_rows(client, decision.uid) if r["id"] == decision.uid), None)
     if row is None:
         return "missing", ""

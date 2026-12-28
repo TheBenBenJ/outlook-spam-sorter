@@ -46,12 +46,18 @@ def parse(path: Path, raw: Any) -> Decision | None:
     """Build a Decision from a request's JSON, or None when a field is missing or unexpected."""
     if not isinstance(raw, dict):
         return None
-    values = {key: raw.get(key) for key in ("folder", "uid", "sender", "subject", "choice")}
-    if not all(isinstance(value, str) for value in values.values()):
+    folder, uid, sender, subject, choice = (raw.get(key) for key in ("folder", "uid", "sender", "subject", "choice"))
+    if not (
+        isinstance(folder, str)
+        and isinstance(uid, str)
+        and isinstance(sender, str)
+        and isinstance(subject, str)
+        and isinstance(choice, str)
+    ):
         return None
-    if values["choice"] not in CHOICES or not re.fullmatch(r"[0-9]{1,10}", values["uid"]):
+    if choice not in CHOICES or not re.fullmatch(r"[0-9]{1,10}", uid):
         return None
-    return Decision(path=path, **values)
+    return Decision(path=path, folder=folder, uid=uid, sender=sender, subject=subject, choice=choice)
 
 
 def pending(data_dir: Path) -> list[Decision]:
